@@ -252,6 +252,9 @@ void capture_workspace(const std::string& request_json, const std::string& outpu
             {"material_color", {volume->color.r(), volume->color.g(), volume->color.b(), volume->color.a()}},
             {"bounds_mm", {{"min", vector_json(box.min)}, {"max", vector_json(box.max)}}}});
     }
+    // Discard toolbar drawing errors before uploading any toolpath buffers.
+    for (GLenum error = glGetError(); error != GL_NO_ERROR; error = glGetError())
+        BOOST_LOG_TRIVIAL(warning) << "Discarding an earlier GUI OpenGL error before capture: " << error;
     std::optional<libvgcode::Viewer> viewer;
     Slic3r::ScopeGuard release_viewer([&]() { if (viewer) viewer->shutdown(); });
     const std::string coloring = request.value("coloring", "feature");
@@ -277,6 +280,11 @@ void capture_workspace(const std::string& request_json, const std::string& outpu
         const auto* colors = config.option<ConfigOptionStrings>("filament_colour");
         auto data = libvgcode::convert(result, colors ? colors->values : result.extruder_colors, {}, *viewer);
         for (const auto& vertex : data.vertices) {
+            // The viewer colors hidden travels too, but extends its palette only for extrusions.
+            if (vertex.is_travel() && vertex.extruder_id >= data.tools_colors.size()) {
+                const auto& fallback = libvgcode::DUMMY_COLOR;
+                data.tools_colors.resize(vertex.extruder_id + 1, {fallback[0], fallback[1], fallback[2], 255});
+            }
             if (!vertex.is_extrusion() && !(select_lines && vertex.is_travel()))
                 continue;
             const Vec3d position = libvgcode::convert(vertex.position).cast<double>();
@@ -284,11 +292,6 @@ void capture_workspace(const std::string& request_json, const std::string& outpu
                 const Vec3d padding = Vec3d::Constant(viewer->get_travels_radius());
                 bounds.merge(Vec3d(position - padding));
                 bounds.merge(Vec3d(position + padding));
-                // The viewer normally fills the palette from extrusions, which a selection can omit.
-                if (vertex.extruder_id >= data.tools_colors.size()) {
-                    const auto& fallback = libvgcode::DUMMY_COLOR;
-                    data.tools_colors.resize(vertex.extruder_id + 1, {fallback[0], fallback[1], fallback[2], 255});
-                }
                 continue;
             }
             const Vec3d radius = Vec3d::Constant(0.5 * vertex.width);
@@ -298,6 +301,7 @@ void capture_workspace(const std::string& request_json, const std::string& outpu
         if (!bounds.defined)
             throw std::runtime_error("No visible moves found in the supplied G-code");
         viewer->load(std::move(data));
+        check_gl_error("toolpath upload");
         viewer->set_view_type(coloring == "feature" ? libvgcode::EViewType::FeatureType : libvgcode::EViewType::Tool);
         viewer->set_translucent_filaments(false);
         for (size_t i = 0; i < size_t(libvgcode::EOptionType::COUNT); ++i) {
@@ -395,10 +399,6 @@ void capture_workspace(const std::string& request_json, const std::string& outpu
     if (!camera.apply_projection(bounds))
         throw std::runtime_error("Native camera cannot project the requested view");
 
-    // The interactive GUI shares this context and may leave errors from its
-    // toolbar drawing. Capture checks only its own framebuffer and draw calls.
-    for (GLenum error = glGetError(); error != GL_NO_ERROR; error = glGetError())
-        BOOST_LOG_TRIVIAL(warning) << "Discarding an earlier GUI OpenGL error before capture: " << error;
     Framebuffer framebuffer;
     framebuffer.allocate(width, height);
     check_gl_error("framebuffer allocation");
