@@ -253,6 +253,7 @@
 #include "PluginsDialog.hpp"
 #include "SpeedDialDialog.hpp"
 #include "TerminalDialog.hpp"
+#include "libslic3r/Format/ProjectStrategy.hpp"
 #include "libslic3r/Format/STEP.hpp"
 #include "libslic3r/Semver.hpp"
 #include "slic3r/GUI/ActionRegistry.hpp"
@@ -956,26 +957,29 @@ void GUI_App::post_init()
             mainframe->select_prepare_for_gl_init();
             plater_->select_view_3D("3D");
             plater_->suppress_background_process(true);
-            const std::vector<boost::filesystem::path> input_files(
-                init_params->input_files.begin(), init_params->input_files.end());
-            const auto loaded = plater_->load_files(input_files,
-                LoadStrategy::LoadModel | LoadStrategy::LoadConfig |
-                    LoadStrategy::Silence | LoadStrategy::SkipSlicedFiles |
-                        LoadStrategy::SkipEditableAttachments | LoadStrategy::PreservePlateAssignments, false);
-            if (init_params->capture_requires_interaction)
-                throw Slic3r::RuntimeError("Workspace capture import requires user interaction");
-            if (loaded.empty())
-                throw Slic3r::RuntimeError("Workspace capture could not load the project layout");
-            plater_->suppress_background_process(true);
-            // Layout capture uses the native model-placement representation,
-            // including estimated towers, even when the package contains G-code.
-            plater_->set_using_exported_file(false);
-            mainframe->select_prepare_for_gl_init();
-            plater_->select_view_3D("3D");
+            if (!init_params->input_gcode) {
+                const std::vector<boost::filesystem::path> input_files(
+                    init_params->input_files.begin(), init_params->input_files.end());
+                const auto loaded = plater_->load_files(input_files,
+                    LoadStrategy::LoadModel | LoadStrategy::LoadConfig |
+                        LoadStrategy::Silence | LoadStrategy::SkipSlicedFiles |
+                            LoadStrategy::SkipEditableAttachments | LoadStrategy::PreservePlateAssignments, false);
+                if (init_params->capture_requires_interaction)
+                    throw Slic3r::RuntimeError("Workspace capture import requires user interaction");
+                if (loaded.empty())
+                    throw Slic3r::RuntimeError("Workspace capture could not load the project layout");
+                plater_->suppress_background_process(true);
+                // Layout capture uses the native model-placement representation,
+                // including estimated towers, even when the package contains G-code.
+                plater_->set_using_exported_file(false);
+                mainframe->select_prepare_for_gl_init();
+                plater_->select_view_3D("3D");
+            }
             plater_->canvas3D()->render(true);
             if (init_params->capture_requires_interaction)
                 throw Slic3r::RuntimeError("Workspace capture initialization requires user interaction");
-            capture_workspace(init_params->capture_request_json, init_params->capture_output_directory);
+            capture_workspace(init_params->capture_request_json, init_params->capture_output_directory,
+                              init_params->input_gcode ? init_params->input_files.front() : std::string{});
             init_params->capture_exit_code = 0;
         } catch (const WorkspaceCaptureUnavailable& error) {
             BOOST_LOG_TRIVIAL(error) << "Workspace capture unavailable: " << error.what();
