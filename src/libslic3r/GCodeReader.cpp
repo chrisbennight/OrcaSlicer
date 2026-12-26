@@ -156,6 +156,7 @@ bool GCodeReader::parse_file_raw_internal(const std::string &filename, ParseLine
     // Line buffer.
     std::string gcode_line;
     size_t file_pos = 0;
+    bool trailing_cr = false;
     m_parsing = true;
     for (;;) {
         size_t cnt_read = ::fread(buffer.data(), 1, buffer.size(), in.f);
@@ -164,6 +165,12 @@ bool GCodeReader::parse_file_raw_internal(const std::string &filename, ParseLine
         bool eof       = cnt_read == 0;
         auto it        = buffer.begin();
         auto it_bufend = buffer.begin() + cnt_read;
+        // A CR at the end of the previous buffer already completed this line.
+        if (trailing_cr && it != it_bufend && *it == '\n') {
+            line_end_callback(file_pos + 1);
+            ++it;
+        }
+        trailing_cr = cnt_read != 0 && buffer[cnt_read - 1] == '\r';
         while (it != it_bufend || (eof && ! gcode_line.empty())) {
             // Find end of line.
             bool eol    = false;

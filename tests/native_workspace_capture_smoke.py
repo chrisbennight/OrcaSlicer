@@ -193,7 +193,10 @@ G1 X30 E2
 G1 X10 Y20
 G1 X30 E0.7
 """
-    source.write_text(tracks)
+    # Split a CRLF across the native reader's buffer boundary. The mask must
+    # still select the two intended lines after the split.
+    tracks = ";".ljust(65536 * 10 - 1) + "\r\n" + tracks
+    source.write_bytes(tracks.encode())
     # A negative 45 degree camera rotation about X looks down at the bed from -Y.
     view = {**request["camera"], "orientation": [math.cos(math.pi / 8), -math.sin(math.pi / 8), 0, 0]}
     for mode in ("feature", "filament"):
@@ -218,7 +221,7 @@ G1 X30 E0.7
             assert len(bands) == len(expected) and len(bands[-2]) > 1.5 * len(bands[-1]), "extrusion widths lost"
             if mode == "filament":
                 assert any(r > b for r, g, b in column) and any(b > r for r, g, b in column if (r, g, b) != background)
-    assert source.read_text() == tracks
+    assert source.read_bytes() == tracks.encode()
 
 
 def main(app):

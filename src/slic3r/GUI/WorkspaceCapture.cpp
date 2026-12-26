@@ -280,6 +280,17 @@ void capture_workspace(const std::string& request_json, const std::string& outpu
             if (!vertex.is_extrusion() && !(select_lines && vertex.is_travel()))
                 continue;
             const Vec3d position = libvgcode::convert(vertex.position).cast<double>();
+            if (vertex.is_travel()) {
+                const Vec3d padding = Vec3d::Constant(viewer->get_travels_radius());
+                bounds.merge(Vec3d(position - padding));
+                bounds.merge(Vec3d(position + padding));
+                // The viewer normally fills the palette from extrusions, which a selection can omit.
+                if (vertex.extruder_id >= data.tools_colors.size()) {
+                    const auto& fallback = libvgcode::DUMMY_COLOR;
+                    data.tools_colors.resize(vertex.extruder_id + 1, {fallback[0], fallback[1], fallback[2], 255});
+                }
+                continue;
+            }
             const Vec3d radius = Vec3d::Constant(0.5 * vertex.width);
             bounds.merge(Vec3d(position - radius - Vec3d(0, 0, vertex.height)));
             bounds.merge(Vec3d(position + radius));
