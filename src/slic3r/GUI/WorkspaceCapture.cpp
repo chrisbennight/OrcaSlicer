@@ -4,6 +4,14 @@
 
 #include "BuildCommit.hpp"
 #include "Camera.hpp"
+#include "LibVGCode/LibVGCodeWrapper.hpp"
+#include "libslic3r/Config.hpp"
+#include "libslic3r/ExtrusionEntity.hpp"
+#include "libslic3r/GCode/GCodeProcessor.hpp"
+#include "libvgcode/include/GCodeInputData.hpp"
+#include "libvgcode/include/PathVertex.hpp"
+#include "libvgcode/include/Viewer.hpp"
+#include "libvgcode/include/Types.hpp"
 #include "GLCanvas3D.hpp"
 #include "GUI_App.hpp"
 #include "GUI_Init.hpp"
@@ -11,14 +19,22 @@
 #include "PartPlate.hpp"
 #include "Plater.hpp"
 #include "libslic3r/PNGReadWrite.hpp"
+#include "libslic3r/Point.hpp"
 #include "libslic3r/PrintConfig.hpp"
 #include "libslic3r/Utils.hpp"
 #include "nlohmann/json.hpp"
 
 #include <boost/nowide/fstream.hpp>
-#include <boost/filesystem.hpp>
+#include <boost/filesystem/file_status.hpp>
+#include <boost/filesystem/operations.hpp>
+#include <boost/filesystem/path.hpp>
 #include <boost/log/trivial.hpp>
+#include <algorithm>
 #include <cmath>
+#include <ios>
+#include <optional>
+#include <utility>
+#include <vector>
 #include <limits>
 #include <set>
 #include <stdexcept>
@@ -76,6 +92,44 @@ std::set<int> selection(const json& request, const char* key, int count)
     return result;
 }
 
+// One byte per physical G-code line. A single arc can produce many moves with
+// the same line number. Keep excluded endpoints so the next path starts in place.
+void select_moves(GCodeProcessorResult& result, const std::string& output_directory)
+{
+    const auto path = boost::filesystem::path(output_directory) / "source.lines";
+    if (!boost::filesystem::is_regular_file(boost::filesystem::symlink_status(path)))
+        throw std::runtime_error("G-code selection requires a regular source.lines file");
+    const auto size = boost::filesystem::file_size(path);
+    const auto last_end = result.lines_ends.empty() ? 0 : result.lines_ends.back();
+    const auto lines = result.lines_ends.size() + (last_end < boost::filesystem::file_size(result.filename));
+    if (size != lines)
+        throw std::runtime_error("G-code selection length does not match the input");
+    std::vector<unsigned char> mask(lines);
+    boost::nowide::ifstream input(path.string(), std::ios::binary);
+    if (!input.read(reinterpret_cast<char*>(mask.data()), size) ||
+        std::any_of(mask.begin(), mask.end(), [](unsigned char value) { return value > 2; }))
+        throw std::runtime_error("Invalid G-code selection");
+
+    for (auto& move : result.moves) {
+        if (move.type != EMoveType::Extrude && move.type != EMoveType::Travel && move.type != EMoveType::Wipe)
+            continue;
+        if (move.gcode_id == 0 || move.gcode_id > mask.size())
+            throw std::runtime_error("Missing source line for G-code move");
+        auto& value = mask[move.gcode_id - 1];
+        if (value == 0) {
+            move.type = EMoveType::Noop;
+            continue;
+        }
+        if (move.type == EMoveType::Wipe)
+            move.type = EMoveType::Travel;
+        if ((value & 3) != (move.type == EMoveType::Extrude ? 1 : 2))
+            throw std::runtime_error("Selected G-code line disagrees with the native move type");
+        value |= 4; // This source line matched at least one native move.
+    }
+    if (std::any_of(mask.begin(), mask.end(), [](unsigned char value) { return value == 1 || value == 2; }))
+        throw std::runtime_error("Selected G-code line has no matching native move");
+}
+
 // Capture owns these objects only while the application's GL context is current.
 struct Framebuffer {
     GLint previous_framebuffer { 0 };
@@ -123,7 +177,7 @@ struct Framebuffer {
 };
 }
 
-void capture_workspace(const std::string& request_json, const std::string& output_directory)
+void capture_workspace(const std::string& request_json, const std::string& output_directory, const std::string& gcode)
 {
     const json request = json::parse(request_json);
     const int width = request.at("width").get<int>();
@@ -138,8 +192,10 @@ void capture_workspace(const std::string& request_json, const std::string& outpu
     PartPlateList& plates = plater.get_partplate_list();
     // Rebuild after resolving the printer. Placements without a saved plate
     // use geometry, while explicitly assigned instances keep their source plate.
-    plates.reload_all_objects(false, -1, true);
-    canvas.reload_scene(true);
+    if (gcode.empty()) {
+        plates.reload_all_objects(false, -1, true);
+        canvas.reload_scene(true);
+    }
 
     GLint max_size = 0;
     glGetIntegerv(GL_MAX_RENDERBUFFER_SIZE, &max_size);
@@ -148,7 +204,7 @@ void capture_workspace(const std::string& request_json, const std::string& outpu
 
     auto selected_plates = selection(request, "plates", plates.get_plate_count());
     const auto selected_objects = selection(request, "objects", int(plater.model().objects.size()));
-    if (selected_plates.empty())
+    if (gcode.empty() && selected_plates.empty())
         for (int i = 0; i != plates.get_plate_count(); ++i)
             selected_plates.insert(i);
     const auto& visibility = request.at("visibility");
@@ -186,7 +242,7 @@ void capture_workspace(const std::string& request_json, const std::string& outpu
             bounds.merge(plate->get_capture_bounding_box(show_beds, show_identifiers));
     }
     for (const GLVolume* volume : canvas.get_volumes().volumes) {
-        if (!visible(*volume))
+        if (!gcode.empty() || !visible(*volume))
             continue;
         const auto box = volume->transformed_bounding_box();
         bounds.merge(box);
@@ -195,6 +251,49 @@ void capture_workspace(const std::string& request_json, const std::string& outpu
             {"prime_tower", volume->is_wipe_tower}, {"world_matrix", matrix_json(volume->world_matrix())},
             {"material_color", {volume->color.r(), volume->color.g(), volume->color.b(), volume->color.a()}},
             {"bounds_mm", {{"min", vector_json(box.min)}, {"max", vector_json(box.max)}}}});
+    }
+    std::optional<libvgcode::Viewer> viewer;
+    Slic3r::ScopeGuard release_viewer([&]() { if (viewer) viewer->shutdown(); });
+    const std::string coloring = request.value("coloring", "feature");
+    const bool select_lines = request.value("select_lines", false);
+    if (select_lines && gcode.empty())
+        throw std::runtime_error("Selecting G-code lines requires a G-code input");
+    json legend = json::object();
+    if (!gcode.empty()) {
+        if (!selected_plates.empty() || !selected_objects.empty() || show_beds || show_identifiers || show_towers)
+            throw std::runtime_error("G-code capture requires empty layout selections and hidden layout elements");
+        if (coloring != "feature" && coloring != "filament")
+            throw std::runtime_error("G-code coloring must be feature or filament");
+
+        GCodeProcessor processor;
+        processor.init_filament_maps_and_nozzle_type_when_import_only_gcode();
+        processor.process_file(gcode);
+        auto& result = processor.result();
+        if (select_lines)
+            select_moves(result, output_directory);
+        viewer.emplace();
+        viewer->init(reinterpret_cast<const char*>(glGetString(GL_VERSION)));
+        const auto config = processor.export_config_for_render();
+        const auto* colors = config.option<ConfigOptionStrings>("filament_colour");
+        auto data = libvgcode::convert(result, colors ? colors->values : result.extruder_colors, {}, *viewer);
+        for (const auto& vertex : data.vertices) {
+            if (!vertex.is_extrusion() && !(select_lines && vertex.is_travel()))
+                continue;
+            const Vec3d position = libvgcode::convert(vertex.position).cast<double>();
+            const Vec3d radius = Vec3d::Constant(0.5 * vertex.width);
+            bounds.merge(Vec3d(position - radius - Vec3d(0, 0, vertex.height)));
+            bounds.merge(Vec3d(position + radius));
+        }
+        if (!bounds.defined)
+            throw std::runtime_error("No visible moves found in the supplied G-code");
+        viewer->load(std::move(data));
+        viewer->set_view_type(coloring == "feature" ? libvgcode::EViewType::FeatureType : libvgcode::EViewType::Tool);
+        viewer->set_translucent_filaments(false);
+        for (size_t i = 0; i < size_t(libvgcode::EOptionType::COUNT); ++i) {
+            const auto option = static_cast<libvgcode::EOptionType>(i);
+            if (viewer->is_option_visible(option) != (select_lines && option == libvgcode::EOptionType::Travels))
+                viewer->toggle_option_visibility(option);
+        }
     }
     if (!bounds.defined)
         throw std::runtime_error("No native layout content matches the capture selection");
@@ -295,14 +394,34 @@ void capture_workspace(const std::string& request_json, const std::string& outpu
     glClearColor(0.12f, 0.14f, 0.18f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     glEnable(GL_DEPTH_TEST);
-    const bool bottom = camera.get_dir_forward().z() > 0;
-    if (show_current_bed)
-        canvas.render_workspace_bed();
-    plates.render(camera.get_view_matrix(), camera.get_projection_matrix(), bottom,
-        false, true, -1, false, true, false, false, &selected_plates, show_identifiers, show_beds, false);
-    check_gl_error("plate rendering");
-    canvas.render_workspace_volumes(visible);
-    check_gl_error("model rendering");
+    if (viewer) {
+        const Matrix4f view_matrix = camera.get_view_matrix().matrix().cast<float>();
+        const Matrix4f projection_matrix = camera.get_projection_matrix().matrix().cast<float>();
+        viewer->render(libvgcode::convert(view_matrix), libvgcode::convert(projection_matrix));
+        check_gl_error("toolpath rendering");
+        std::set<int> seen;
+        for (size_t i = 0; i < viewer->get_vertices_count(); ++i) {
+            const auto& vertex = viewer->get_vertex_at(i);
+            if (!vertex.is_extrusion() && !(select_lines && vertex.is_travel()))
+                continue;
+            if (coloring == "filament") {
+                if (seen.insert(vertex.extruder_id).second)
+                    legend["material " + std::to_string(vertex.extruder_id)] = viewer->get_vertex_color(vertex);
+            } else if (seen.insert(vertex.is_travel() ? -1 : int(vertex.role)).second) {
+                const auto name = vertex.is_travel() ? "travel" : ExtrusionEntity::role_to_string(libvgcode::convert(vertex.role));
+                legend[name] = viewer->get_vertex_color(vertex);
+            }
+        }
+    } else {
+        const bool bottom = camera.get_dir_forward().z() > 0;
+        if (show_current_bed)
+            canvas.render_workspace_bed();
+        plates.render(camera.get_view_matrix(), camera.get_projection_matrix(), bottom,
+            false, true, -1, false, true, false, false, &selected_plates, show_identifiers, show_beds, false);
+        check_gl_error("plate rendering");
+        canvas.render_workspace_volumes(visible);
+        check_gl_error("model rendering");
+    }
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
     std::vector<uint8_t> pixels(size_t(width) * size_t(height) * 3);
     glReadPixels(0, 0, width, height, GL_RGB, GL_UNSIGNED_BYTE, pixels.data());
@@ -330,6 +449,13 @@ void capture_workspace(const std::string& request_json, const std::string& outpu
         {"view_matrix", matrix_json(camera.get_view_matrix())},
         {"projection_matrix", matrix_json(camera.get_projection_matrix())},
         {"volumes", volumes}, {"graphics_renderer", reinterpret_cast<const char*>(glGetString(GL_RENDERER))}};
+    if (viewer) {
+        result["kind"] = "native_orca_toolpaths";
+        result["representation"] = "gcode_extrusions";
+        result["coloring"] = coloring;
+        result["legend_rgb"] = legend;
+        result.erase("prime_towers");
+    }
     boost::nowide::ofstream output(metadata_path.string());
     output << result.dump(2);
     output.close();

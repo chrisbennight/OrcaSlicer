@@ -1504,8 +1504,9 @@ int CLI::run(int argc, char **argv)
         BOOST_LOG_TRIVIAL(error) << "Workspace capture requires a nonempty request file and cannot be combined with other actions";
         return 1;
     }
-    if (capture_workspace && (m_input_files.size() != 1 || !boost::algorithm::iends_with(m_input_files.front(), ".3mf"))) {
-        BOOST_LOG_TRIVIAL(error) << "Workspace capture requires exactly one project 3MF";
+    if (capture_workspace && (m_input_files.size() != 1 ||
+        (!boost::algorithm::iends_with(m_input_files.front(), ".3mf") && !is_gcode_file(m_input_files.front())))) {
+        BOOST_LOG_TRIVIAL(error) << "Workspace capture requires one 3MF project or G-code file";
         return 1;
     }
     bool start_gui = (m_actions.empty() || capture_workspace) && !downward_check;

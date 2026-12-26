@@ -12770,7 +12770,7 @@ CLIActionsConfigDef::CLIActionsConfigDef()
 
     def = this->add("capture_workspace", coString);
     def->label = L("Capture workspace");
-    def->tooltip = L("Capture the native project layout using a JSON view request, without slicing or saving the project.");
+    def->tooltip = L("Capture a 3MF layout or G-code toolpaths without slicing. Use select_lines in the view request to read source.lines.");
     def->cli_params = "view-request.json";
     def->set_default_value(new ConfigOptionString());
 

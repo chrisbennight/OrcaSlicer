@@ -13,6 +13,6 @@ public:
 
 // The caller owns the disposable application, display, working directory and
 // deadline and validates the request before importing the source project.
-void capture_workspace(const std::string& request_json, const std::string& output_directory);
+void capture_workspace(const std::string& request_json, const std::string& output_directory, const std::string& gcode);
 
 }}
